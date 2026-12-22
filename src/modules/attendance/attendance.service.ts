@@ -220,9 +220,11 @@ export class AttendanceService {
     }
   }
 
-  async findAttendance(userId, contextId, date) {
+  async findAttendance(tenantId, userId, contextId, date) {
+    // Scoped by tenant so a record of another tenant is never found and overwritten.
     let data = await this.attendanceRepository.findOne({
       where: {
+        tenantId,
         userId,
         contextId,
         attendanceDate: date,
@@ -656,6 +658,7 @@ export class AttendanceService {
     try {
       attendanceDto.updatedBy = loginUserId;
       let attendancefound = await this.findAttendance(
+        attendanceDto.tenantId,
         attendanceDto.userId,
         attendanceDto.contextId,
         attendanceDto.attendanceDate,
@@ -671,7 +674,8 @@ export class AttendanceService {
         await this.attendanceRepository.save(data);
       return updatedAttendanceRecord;
     } catch (error) {
-      return error;
+      // Re-throw so callers report the failure instead of treating the error object as an updated record.
+      throw error;
     }
   }
 

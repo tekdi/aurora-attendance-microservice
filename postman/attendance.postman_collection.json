@@ -1,0 +1,1890 @@
+{
+  "info": {
+    "_postman_id": "64089500-5e2a-4611-a4b9-3038fa7e4e58",
+    "name": "Aurora Attendance Service",
+    "description": "Records attendance: **one row per tenant + user + context ID + date** in the `Attendance` table. The context is a cohort (`context: \"cohort\"`, `contextId` = cohort ID: day-level attendance) or a session (`context: \"event\"`, `contextId` = the event service's `eventRepetitionId`). Marking the same user again for the same tenant, context ID and date **updates** the existing row (upsert); `context` itself is not part of the key.\n\n`bulkAttendanceV2` with `context: \"event\"` also keeps the day's cohort row in sync: a learner who is `present` in **any** session that day is `present` for the cohort, otherwise `absent`.\n\n### Main concepts / tables\n- `Attendance`: `attendanceId`, `tenantId`, `userId`, `attendanceDate` (date), `attendance` (`present` | `absent` | `on-leave`), `context`, `contextId`, `scope` (`Learner` or `self` = a facilitator's own attendance), `remark`, `latitude`, `longitude`, `image`, `metaData` (JSON), `syncTime`, `session`, audit columns.\n- `RolePermission`: role → API path permissions. The permission middleware that would read it is **not applied** to any route (RBAC is not enforced in this service).\n- Optional Kafka: when `KAFKA_ENABLED=true`, every create/update/delete publishes `ATTENDANCE_CREATED/UPDATED/DELETED` to `KAFKA_TOPIC` (default `user-topic`) for the reporting service.\n\n### Run locally\n1. `cp .env.example .env` and set the `POSTGRES_*` values (an existing, **empty** database).\n2. `npm install`, then `npm run db:setup` once (restores `database/init/init-db.dump`, a pg_dump 15 custom-format dump: needs `pg_restore` 15 or newer on the PATH).\n3. `npm run start:dev`. Port **3000**, global prefix **`/api/v1`**, Swagger UI at `http://localhost:3000/api-docs`.\n\n### Headers and auth\n- `Authorization: Bearer <JWT>` on every `/attendance` route: only decoded (not verified); `sub` is used as the acting user ID. The collection sends `{{accessToken}}` (an unsigned synthetic token whose `sub` is `{{userId}}`).\n- `tenantid: <tenant UUID>` on every `/attendance` route. All reads, upserts and deletes are scoped to this tenant.\n- The `role-permission` routes and `GET /` need no headers.\n\nIn deployed environments requests normally go through the API gateway (shiksha-middleware), which verifies the token and forwards to this service; **this collection calls the service directly**.\n\n### Business rules worth knowing\n- `attendanceDate` must be `yyyy-mm-dd`, a real calendar date and **not after today in IST** (the server adds a hard-coded +5:30 to the current UTC time). There is no lower limit: any past date can be marked or changed.\n- No check that the user, cohort or session exists (no calls to other services).\n- `attendance` values: `present`, `absent`, `on-leave`.\n- `scope`: single create accepts `self` or `Learner` (default `Learner`); both bulk APIs **always** store `Learner`, whatever is sent.\n\n### Variables\n| Variable | Use |\n|---|---|\n| `attendanceBaseUrl` | Base URL including the prefix, e.g. `http://localhost:3000/api/v1` |\n| `accessToken` | Bearer token (synthetic, unsigned; `sub` = `userId`) |\n| `tenantId` | Sent in the `tenantid` header |\n| `userId` | The acting user (facilitator); the token's `sub` |\n| `learnerId1`, `learnerId2` | Learners whose attendance is marked |\n| `cohortId` | Cohort context ID |\n| `eventRepetitionId` | Session context ID (an event-service `eventRepetitionId`) |\n| `attendanceDate` | Date to mark; set to yesterday (IST) by the collection pre-request script |\n| `futureDate` | A date after today, used by the negative test |\n| `attendanceId` | Set by \"Create attendance\" |\n| `rolePermissionId` | Permission row ID used by the role-permission requests |\n| `autoDates` | `true` (default): the collection pre-request script recalculates `attendanceDate` and `futureDate` on every request; set to `false` to use fixed values |\n\n\nKnown security issues are tracked separately and are not listed in this collection.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{accessToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "item": [
+    {
+      "name": "Health",
+      "description": "Root route of the service (`AppController`). Useful to check that the service is up. No headers needed.",
+      "item": [
+        {
+          "name": "Health check",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 200', function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": []
+            },
+            "description": "Returns the plain text `Hello World!`. No headers or auth needed.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "GET",
+                "header": [],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": []
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "text",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "text/html; charset=utf-8"
+                }
+              ],
+              "body": "Hello World!"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Attendance",
+      "description": "`AttendanceController` (`/attendance`): mark, search and delete attendance. Every route needs the `Authorization` (Bearer) and `tenantid` headers. Run in order: the create/bulk requests produce the rows the list and delete requests use.",
+      "item": [
+        {
+          "name": "Create attendance (cohort, learner)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 201', function () { pm.response.to.have.status(201); });",
+                  "try { const v = json.data.attendanceId; if (v !== undefined && v !== null) { pm.collectionVariables.set('attendanceId', v); } } catch (e) {}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance"
+              ]
+            },
+            "description": "Creates or updates **one** attendance row (upsert).\n\nThe row is looked up by **tenant (`tenantid` header) + `userId` + `contextId` + `attendanceDate`**. Found → it is updated and the API answers `200 Attendance updated successfully`; not found → it is created and the API answers `201 Attendance created successfully`. Either way `data` holds the saved row.\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n\n**Body**\n| Field | Required | Rules |\n|---|---|---|\n| `userId` | yes | UUID: whose attendance |\n| `attendanceDate` | yes | `yyyy-mm-dd`, real calendar date, not after today (IST) |\n| `attendance` | yes | `present` \\| `absent` \\| `on-leave` |\n| `context` | yes | Free text, normally `cohort` or `event` (not validated against a list) |\n| `contextId` | yes | UUID: cohort ID or `eventRepetitionId` |\n| `scope` | no | `self` \\| `Learner` (default `Learner`) |\n| `remark`, `latitude`, `longitude`, `metaData` (object), `syncTime`, `session` | no | stored as given |\n\n**Known issues**\n- `image` cannot be set: the controller overwrites it with the (never present) uploaded file name, so it is always stored as `null`.\n- `tenantId`, `createdBy`, `updatedBy` in the body are ignored/overwritten (taken from the header and token).\n- Kafka event `ATTENDANCE_CREATED` / `ATTENDANCE_UPDATED` is published when Kafka is enabled.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{learnerId1}}\",\n  \"attendanceDate\": \"{{attendanceDate}}\",\n  \"attendance\": \"present\",\n  \"context\": \"cohort\",\n  \"contextId\": \"{{cohortId}}\",\n  \"remark\": \"On time\",\n  \"metaData\": {\n    \"source\": \"postman\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "201 Created (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"userId\": \"22222222-2222-4222-8222-222222222222\",\n  \"attendanceDate\": \"2026-12-20\",\n  \"attendance\": \"present\",\n  \"context\": \"cohort\",\n  \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n  \"remark\": \"On time\",\n  \"metaData\": {\n    \"source\": \"postman\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.post.createAttendanceRecord\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.253Z\",\n  \"params\": {\n    \"resmsgid\": \"0798b645-0858-4656-8e34-9c3b0a9494f5\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Attendance created successfully\"\n  },\n  \"responseCode\": 201,\n  \"data\": {\n    \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n    \"userId\": \"22222222-2222-4222-8222-222222222222\",\n    \"attendanceDate\": \"2026-12-20\",\n    \"attendance\": \"present\",\n    \"remark\": \"On time\",\n    \"metaData\": {\n      \"source\": \"postman\"\n    },\n    \"context\": \"cohort\",\n    \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n    \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n    \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n    \"scope\": \"Learner\",\n    \"latitude\": null,\n    \"longitude\": null,\n    \"image\": null,\n    \"syncTime\": null,\n    \"session\": null,\n    \"attendanceId\": \"7cbd8146-1dcb-4bfd-83bf-5819979164f0\",\n    \"createdAt\": \"2026-12-21T10:52:45.251Z\",\n    \"updatedAt\": \"2026-12-21T10:52:45.251Z\"\n  }\n}"
+            }
+          ]
+        },
+        {
+          "name": "Update attendance (same user, context and date)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 200', function () { pm.response.to.have.status(200); });",
+                  "pm.test('Same attendanceId is updated', function () { pm.expect(json.data.attendanceId).to.eql(pm.collectionVariables.get('attendanceId')); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance"
+              ]
+            },
+            "description": "Same endpoint as create. Because a row already exists for this tenant + `userId` + `contextId` + `attendanceDate`, the row is **updated** (same `attendanceId`) and the API answers **200** `Attendance updated successfully`.\n\nUse this to correct a mark (e.g. present → absent). There is no time window: past dates can be changed at any time.\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n\nBody fields: as in \"Create attendance\".",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{learnerId1}}\",\n  \"attendanceDate\": \"{{attendanceDate}}\",\n  \"attendance\": \"absent\",\n  \"context\": \"cohort\",\n  \"contextId\": \"{{cohortId}}\",\n  \"remark\": \"Corrected: left early\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"userId\": \"22222222-2222-4222-8222-222222222222\",\n  \"attendanceDate\": \"2026-12-20\",\n  \"attendance\": \"absent\",\n  \"context\": \"cohort\",\n  \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n  \"remark\": \"Corrected: left early\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.post.createAttendanceRecord\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.278Z\",\n  \"params\": {\n    \"resmsgid\": \"b73a8b3e-b544-4659-810a-2d217142f071\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Attendance updated successfully\"\n  },\n  \"responseCode\": 200,\n  \"data\": {\n    \"attendanceId\": \"7cbd8146-1dcb-4bfd-83bf-5819979164f0\",\n    \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n    \"userId\": \"22222222-2222-4222-8222-222222222222\",\n    \"attendanceDate\": \"2026-12-20\",\n    \"attendance\": \"absent\",\n    \"remark\": \"Corrected: left early\",\n    \"latitude\": null,\n    \"longitude\": null,\n    \"image\": null,\n    \"metaData\": {\n      \"source\": \"postman\"\n    },\n    \"syncTime\": null,\n    \"session\": null,\n    \"context\": \"cohort\",\n    \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n    \"createdAt\": \"2026-12-21T10:52:45.251Z\",\n    \"updatedAt\": \"2026-12-21T10:52:45.276Z\",\n    \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n    \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n    \"scope\": \"Learner\"\n  }\n}"
+            }
+          ]
+        },
+        {
+          "name": "Create facilitator self attendance (scope self)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 201', function () { pm.response.to.have.status(201); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance"
+              ]
+            },
+            "description": "Marks a facilitator's **own** attendance: `scope: \"self\"` and `userId` = the facilitator. Only the single-record API keeps `scope: self`; the bulk APIs always store `Learner`.\n\n`on-leave` is accepted for any scope (the code comment about teacher-only values is not enforced).\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{userId}}\",\n  \"attendanceDate\": \"{{attendanceDate}}\",\n  \"attendance\": \"on-leave\",\n  \"context\": \"cohort\",\n  \"contextId\": \"{{cohortId}}\",\n  \"scope\": \"self\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "201 Created (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"userId\": \"11111111-1111-4111-8111-111111111111\",\n  \"attendanceDate\": \"2026-12-20\",\n  \"attendance\": \"on-leave\",\n  \"context\": \"cohort\",\n  \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n  \"scope\": \"self\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.post.createAttendanceRecord\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.305Z\",\n  \"params\": {\n    \"resmsgid\": \"83ac9f2c-205d-4810-89b1-c10a405ed102\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Attendance created successfully\"\n  },\n  \"responseCode\": 201,\n  \"data\": {\n    \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n    \"userId\": \"11111111-1111-4111-8111-111111111111\",\n    \"attendanceDate\": \"2026-12-20\",\n    \"attendance\": \"on-leave\",\n    \"context\": \"cohort\",\n    \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n    \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n    \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n    \"scope\": \"self\",\n    \"remark\": null,\n    \"latitude\": null,\n    \"longitude\": null,\n    \"image\": null,\n    \"metaData\": null,\n    \"syncTime\": null,\n    \"session\": null,\n    \"attendanceId\": \"2016b144-32da-4e62-a66b-2aaaeef150b0\",\n    \"createdAt\": \"2026-12-21T10:52:45.302Z\",\n    \"updatedAt\": \"2026-12-21T10:52:45.302Z\"\n  }\n}"
+            }
+          ]
+        },
+        {
+          "name": "Create attendance - future date rejected",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 400', function () { pm.response.to.have.status(400); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance"
+              ]
+            },
+            "description": "Negative example: `attendanceDate` after today (IST) is rejected by validation with **400** and the message `Attendance date must not be after today`.\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{learnerId1}}\",\n  \"attendanceDate\": \"{{futureDate}}\",\n  \"attendance\": \"present\",\n  \"context\": \"cohort\",\n  \"contextId\": \"{{cohortId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "400 Bad Request (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"userId\": \"22222222-2222-4222-8222-222222222222\",\n  \"attendanceDate\": \"2026-12-23\",\n  \"attendance\": \"present\",\n  \"context\": \"cohort\",\n  \"contextId\": \"cccccccc-0000-4000-8000-000000000001\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"message\": [\n    \"Attendance date must not be after today\"\n  ],\n  \"error\": \"Bad Request\",\n  \"statusCode\": 400\n}"
+            }
+          ]
+        },
+        {
+          "name": "Create attendance - missing tenantid header",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 400', function () { pm.response.to.have.status(400); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance"
+              ]
+            },
+            "description": "Negative example: without the `tenantid` header the controller answers **400** with `{\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}`.\n\nNote: body validation runs first, so an invalid body gives the validation 400 instead.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{learnerId1}}\",\n  \"attendanceDate\": \"{{attendanceDate}}\",\n  \"attendance\": \"present\",\n  \"context\": \"cohort\",\n  \"contextId\": \"{{cohortId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "400 Bad Request (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"userId\": \"22222222-2222-4222-8222-222222222222\",\n  \"attendanceDate\": \"2026-12-20\",\n  \"attendance\": \"present\",\n  \"context\": \"cohort\",\n  \"contextId\": \"cccccccc-0000-4000-8000-000000000001\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"statusCode\": 400,\n  \"errorMessage\": \"tenantId is missing in headers\"\n}"
+            }
+          ]
+        },
+        {
+          "name": "Bulk attendance V1 (cohort)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 201', function () { pm.response.to.have.status(201); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance/bulkAttendance",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance",
+                "bulkAttendance"
+              ]
+            },
+            "description": "Marks attendance for **many users** for one date and one context. Each entry is upserted with the same key as the single API (tenant + user + `contextId` + date).\n\n**V1 does not update the day's cohort row when marking session (`event`) attendance**; use `bulkAttendanceV2` for that. The event service's Zoom attendance still calls this V1 API.\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n\n**Body**\n| Field | Required | Rules |\n|---|---|---|\n| `attendanceDate` | yes | `yyyy-mm-dd`, real date, not after today (IST) |\n| `context` | yes | `cohort` or `event` |\n| `contextId` | yes | UUID |\n| `scope` | no | ignored: always stored as `Learner` |\n| `cohortId` | no | ignored by V1 |\n| `userAttendance[]` | yes | each: `userId` (UUID, required), `attendance` (`present`\\|`absent`\\|`on-leave`, required), optional `remark`, `latitude`, `longitude`, `image`, `metaData` (object), `syncTime`, `session` |\n\n**Responses**\n- All saved: `201` `{ totalCount, responses: [{status: created|updated, attendance}] }`, message `Bulk Attendance Updated successfully`.\n- Some failed: `201` `{ count, errors, successresults }`, message `Bulk Attendance Processed with some errors`.\n- All failed: `400`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"attendanceDate\": \"{{attendanceDate}}\",\n  \"context\": \"cohort\",\n  \"contextId\": \"{{cohortId}}\",\n  \"userAttendance\": [\n    {\n      \"userId\": \"{{learnerId1}}\",\n      \"attendance\": \"present\"\n    },\n    {\n      \"userId\": \"{{learnerId2}}\",\n      \"attendance\": \"absent\",\n      \"remark\": \"Unwell\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "201 Created (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance/bulkAttendance",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance",
+                    "bulkAttendance"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"attendanceDate\": \"2026-12-20\",\n  \"context\": \"cohort\",\n  \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n  \"userAttendance\": [\n    {\n      \"userId\": \"22222222-2222-4222-8222-222222222222\",\n      \"attendance\": \"present\"\n    },\n    {\n      \"userId\": \"33333333-3333-4333-8333-333333333333\",\n      \"attendance\": \"absent\",\n      \"remark\": \"Unwell\"\n    }\n  ]\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.post.bulkAttendance\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.379Z\",\n  \"params\": {\n    \"resmsgid\": \"77a663a2-46f3-4929-ac53-9fb31025b7dc\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Bulk Attendance Updated successfully\"\n  },\n  \"responseCode\": 201,\n  \"totalCount\": 2,\n  \"responses\": [\n    {\n      \"status\": \"updated\",\n      \"attendance\": {\n        \"attendanceId\": \"7cbd8146-1dcb-4bfd-83bf-5819979164f0\",\n        \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n        \"userId\": \"22222222-2222-4222-8222-222222222222\",\n        \"attendanceDate\": \"2026-12-20\",\n        \"attendance\": \"present\",\n        \"remark\": \"Corrected: left early\",\n        \"latitude\": null,\n        \"longitude\": null,\n        \"image\": null,\n        \"metaData\": {\n          \"source\": \"postman\"\n        },\n        \"syncTime\": null,\n        \"session\": null,\n        \"context\": \"cohort\",\n        \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n        \"createdAt\": \"2026-12-21T10:52:45.251Z\",\n        \"updatedAt\": \"2026-12-21T10:52:45.369Z\",\n        \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"scope\": \"Learner\"\n      }\n    },\n    {\n      \"status\": \"created\",\n      \"attendance\": {\n        \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n        \"userId\": \"33333333-3333-4333-8333-333333333333\",\n        \"attendanceDate\": \"2026-12-20\",\n        \"attendance\": \"absent\",\n        \"remark\": \"Unwell\",\n        \"context\": \"cohort\",\n        \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n        \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"scope\": \"Learner\",\n        \"latitude\": null,\n        \"longitude\": null,\n        \"image\": null,\n        \"metaData\": null,\n        \"syncTime\": null,\n        \"session\": null,\n        \"attendanceId\": \"3cbe9e9b-6ab0-4092-82c3-8c0065048fb3\",\n        \"createdAt\": \"2026-12-21T10:52:45.377Z\",\n        \"updatedAt\": \"2026-12-21T10:52:45.377Z\"\n      }\n    }\n  ]\n}"
+            }
+          ]
+        },
+        {
+          "name": "Bulk attendance V2 (session, syncs cohort day row)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 201', function () { pm.response.to.have.status(201); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance/bulkAttendanceV2",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance",
+                "bulkAttendanceV2"
+              ]
+            },
+            "description": "**Recommended bulk API.** Saves the rows exactly like V1, then, **for `context: \"event\"`**, syncs each user's cohort row for that date:\n- `present` if **any** `event` row of that user on that date (in this tenant) is `present`, else `absent`;\n- the cohort row with `contextId = cohortId` is updated, or created (`context: \"cohort\"`, `scope: Learner`) if missing. Cohort rows of other cohorts are not touched.\n\nFor `context: \"cohort\"` it just saves the rows (no sync).\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n\n**Body**: as V1, plus `cohortId` (UUID), **required when `context` is `event`** (otherwise `400 cohortId is required when context is event`).\n\n**Responses**: as V1 (`201` all saved / `201` partial with `errors` / `400` all failed). A failure of the cohort sync itself is reported in `errors` while the session rows stay saved.\n\n**Note**: the \"any session present\" rule looks at every `event` row of the user that day, not only sessions of this cohort.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"attendanceDate\": \"{{attendanceDate}}\",\n  \"context\": \"event\",\n  \"contextId\": \"{{eventRepetitionId}}\",\n  \"cohortId\": \"{{cohortId}}\",\n  \"userAttendance\": [\n    {\n      \"userId\": \"{{learnerId1}}\",\n      \"attendance\": \"present\",\n      \"metaData\": {\n        \"duration\": 45\n      }\n    },\n    {\n      \"userId\": \"{{learnerId2}}\",\n      \"attendance\": \"present\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "201 Created (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance/bulkAttendanceV2",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance",
+                    "bulkAttendanceV2"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"attendanceDate\": \"2026-12-20\",\n  \"context\": \"event\",\n  \"contextId\": \"eeeeeeee-0000-4000-8000-000000000001\",\n  \"cohortId\": \"cccccccc-0000-4000-8000-000000000001\",\n  \"userAttendance\": [\n    {\n      \"userId\": \"22222222-2222-4222-8222-222222222222\",\n      \"attendance\": \"present\",\n      \"metaData\": {\n        \"duration\": 45\n      }\n    },\n    {\n      \"userId\": \"33333333-3333-4333-8333-333333333333\",\n      \"attendance\": \"present\"\n    }\n  ]\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Created",
+              "code": 201,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.post.bulkAttendanceV2\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.408Z\",\n  \"params\": {\n    \"resmsgid\": \"5120c593-df08-464f-bc64-c7e9fc23899f\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Bulk Attendance Updated successfully\"\n  },\n  \"responseCode\": 201,\n  \"totalCount\": 2,\n  \"responses\": [\n    {\n      \"status\": \"created\",\n      \"attendance\": {\n        \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n        \"userId\": \"22222222-2222-4222-8222-222222222222\",\n        \"attendanceDate\": \"2026-12-20\",\n        \"attendance\": \"present\",\n        \"metaData\": {\n          \"duration\": 45\n        },\n        \"context\": \"event\",\n        \"contextId\": \"eeeeeeee-0000-4000-8000-000000000001\",\n        \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"scope\": \"Learner\",\n        \"remark\": null,\n        \"latitude\": null,\n        \"longitude\": null,\n        \"image\": null,\n        \"syncTime\": null,\n        \"session\": null,\n        \"attendanceId\": \"69c42632-604c-4dc6-af26-f3d94f2f6ba3\",\n        \"createdAt\": \"2026-12-21T10:52:45.399Z\",\n        \"updatedAt\": \"2026-12-21T10:52:45.399Z\"\n      }\n    },\n    {\n      \"status\": \"created\",\n      \"attendance\": {\n        \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n        \"userId\": \"33333333-3333-4333-8333-333333333333\",\n        \"attendanceDate\": \"2026-12-20\",\n        \"attendance\": \"present\",\n        \"context\": \"event\",\n        \"contextId\": \"eeeeeeee-0000-4000-8000-000000000001\",\n        \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"scope\": \"Learner\",\n        \"remark\": null,\n        \"latitude\": null,\n        \"longitude\": null,\n        \"image\": null,\n        \"metaData\": null,\n        \"syncTime\": null,\n        \"session\": null,\n        \"attendanceId\": \"be050e23-4cce-455d-a8db-d53c9bab62ec\",\n        \"createdAt\": \"2026-12-21T10:52:45.402Z\",\n        \"updatedAt\": \"2026-12-21T10:52:45.402Z\"\n      }\n    }\n  ]\n}"
+            }
+          ]
+        },
+        {
+          "name": "Bulk attendance V2 - event context without cohortId",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 400', function () { pm.response.to.have.status(400); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance/bulkAttendanceV2",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance",
+                "bulkAttendanceV2"
+              ]
+            },
+            "description": "Negative example: `context: \"event\"` without `cohortId` → **400** `cohortId is required when context is event`. Nothing is saved.\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"attendanceDate\": \"{{attendanceDate}}\",\n  \"context\": \"event\",\n  \"contextId\": \"{{eventRepetitionId}}\",\n  \"userAttendance\": [\n    {\n      \"userId\": \"{{learnerId1}}\",\n      \"attendance\": \"present\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "400 Bad Request (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance/bulkAttendanceV2",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance",
+                    "bulkAttendanceV2"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"attendanceDate\": \"2026-12-20\",\n  \"context\": \"event\",\n  \"contextId\": \"eeeeeeee-0000-4000-8000-000000000001\",\n  \"userAttendance\": [\n    {\n      \"userId\": \"22222222-2222-4222-8222-222222222222\",\n      \"attendance\": \"present\"\n    }\n  ]\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.post.bulkAttendanceV2\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.427Z\",\n  \"params\": {\n    \"resmsgid\": \"8b04c500-2387-4667-b780-50e122210afd\",\n    \"status\": \"failed\",\n    \"err\": \"cohortId is required when context is event\",\n    \"errmsg\": \"BAD_REQUEST\"\n  },\n  \"responseCode\": 400,\n  \"result\": {}\n}"
+            }
+          ]
+        },
+        {
+          "name": "List attendance - by context and date",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 200', function () { pm.response.to.have.status(200); });",
+                  "pm.test('Returns an attendance list', function () { pm.expect(json.data.attendanceList).to.be.an('array'); });",
+                  "pm.test('Cohort row of learner 2 was synced to present by V2', function () {",
+                  "  const row = json.data.attendanceList.find(r => r.userId === pm.collectionVariables.get('learnerId2'));",
+                  "  pm.expect(row && row.attendance).to.eql('present');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance/list",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance",
+                "list"
+              ]
+            },
+            "description": "Searches attendance rows of the tenant in the `tenantid` header.\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n\n**Body**\n| Field | Rules |\n|---|---|\n| `limit` | number, default 20 |\n| `page` | page number (1-based); offset = `limit * (page - 1)` |\n| `filters` | object. Allowed keys: any `Attendance` column (`userId`, `contextId`, `context`, `scope`, `attendance`, `attendanceDate`, ...) plus `fromDate` + `toDate` (`yyyy-mm-dd`, both needed for a range). A column filter given an array matches any value (e.g. `userId: [..]`). `attendanceDate` also matches rows with a NULL date. Any other key → `400 Please Enter Valid Key to Search` |\n| `sort` | `[column, \"asc\"\\|\"desc\"]` (without facets the column must be an `Attendance` column) |\n| `facets` | array of column names: returns counts and percentages per value instead of rows (see the facets request) |\n\n**Response**: `200` `data.attendanceList` (rows) or, with facets, `data.result`.\n\n**Known issues**: all matching rows are loaded and paging is done in memory (slow for large tenants); no total count is returned; `fromDate` without `toDate` is rejected as an invalid key.\n\nThis example reads the cohort rows for the date: after the V2 call above both learners are `present` for the cohort: learner 2 was marked `absent` by the V1 call and the V2 session call synced the cohort row to `present` (its `remark` is kept).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"limit\": 20,\n  \"page\": 1,\n  \"filters\": {\n    \"contextId\": \"{{cohortId}}\",\n    \"attendanceDate\": \"{{attendanceDate}}\",\n    \"scope\": \"Learner\"\n  },\n  \"sort\": [\n    \"userId\",\n    \"asc\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance/list",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance",
+                    "list"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"limit\": 20,\n  \"page\": 1,\n  \"filters\": {\n    \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n    \"attendanceDate\": \"2026-12-20\",\n    \"scope\": \"Learner\"\n  },\n  \"sort\": [\n    \"userId\",\n    \"asc\"\n  ]\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.post.searchAttendance\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.448Z\",\n  \"params\": {\n    \"resmsgid\": \"a8e8be69-4d50-4f86-a621-0f28933b2f7b\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Attendance List Fetched Successfully\"\n  },\n  \"responseCode\": 200,\n  \"data\": {\n    \"attendanceList\": [\n      {\n        \"attendanceId\": \"7cbd8146-1dcb-4bfd-83bf-5819979164f0\",\n        \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n        \"userId\": \"22222222-2222-4222-8222-222222222222\",\n        \"attendanceDate\": \"2026-12-20\",\n        \"attendance\": \"present\",\n        \"remark\": \"Corrected: left early\",\n        \"latitude\": null,\n        \"longitude\": null,\n        \"image\": null,\n        \"metaData\": {\n          \"source\": \"postman\"\n        },\n        \"syncTime\": null,\n        \"session\": null,\n        \"context\": \"cohort\",\n        \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n        \"createdAt\": \"2026-12-21T10:52:45.251Z\",\n        \"updatedAt\": \"2026-12-21T10:52:45.369Z\",\n        \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"scope\": \"Learner\"\n      },\n      {\n        \"attendanceId\": \"3cbe9e9b-6ab0-4092-82c3-8c0065048fb3\",\n        \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n        \"userId\": \"33333333-3333-4333-8333-333333333333\",\n        \"attendanceDate\": \"2026-12-20\",\n        \"attendance\": \"present\",\n        \"remark\": \"Unwell\",\n        \"latitude\": null,\n        \"longitude\": null,\n        \"image\": null,\n        \"metaData\": null,\n        \"syncTime\": null,\n        \"session\": null,\n        \"context\": \"cohort\",\n        \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n        \"createdAt\": \"2026-12-21T10:52:45.377Z\",\n        \"updatedAt\": \"2026-12-21T10:52:45.406Z\",\n        \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"scope\": \"Learner\"\n      }\n    ]\n  }\n}"
+            }
+          ]
+        },
+        {
+          "name": "List attendance - date range for users",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 200', function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance/list",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance",
+                "list"
+              ]
+            },
+            "description": "Searches attendance rows of the tenant in the `tenantid` header.\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n\n**Body**\n| Field | Rules |\n|---|---|\n| `limit` | number, default 20 |\n| `page` | page number (1-based); offset = `limit * (page - 1)` |\n| `filters` | object. Allowed keys: any `Attendance` column (`userId`, `contextId`, `context`, `scope`, `attendance`, `attendanceDate`, ...) plus `fromDate` + `toDate` (`yyyy-mm-dd`, both needed for a range). A column filter given an array matches any value (e.g. `userId: [..]`). `attendanceDate` also matches rows with a NULL date. Any other key → `400 Please Enter Valid Key to Search` |\n| `sort` | `[column, \"asc\"\\|\"desc\"]` (without facets the column must be an `Attendance` column) |\n| `facets` | array of column names: returns counts and percentages per value instead of rows (see the facets request) |\n\n**Response**: `200` `data.attendanceList` (rows) or, with facets, `data.result`.\n\n**Known issues**: all matching rows are loaded and paging is done in memory (slow for large tenants); no total count is returned; `fromDate` without `toDate` is rejected as an invalid key.\n\nThis example uses a `fromDate`/`toDate` range, an array of `userId`s and sorting by date.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"limit\": 50,\n  \"page\": 1,\n  \"filters\": {\n    \"fromDate\": \"{{attendanceDate}}\",\n    \"toDate\": \"{{attendanceDate}}\",\n    \"userId\": [\n      \"{{learnerId1}}\",\n      \"{{learnerId2}}\"\n    ]\n  },\n  \"sort\": [\n    \"attendanceDate\",\n    \"desc\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance/list",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance",
+                    "list"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"limit\": 50,\n  \"page\": 1,\n  \"filters\": {\n    \"fromDate\": \"2026-12-20\",\n    \"toDate\": \"2026-12-20\",\n    \"userId\": [\n      \"22222222-2222-4222-8222-222222222222\",\n      \"33333333-3333-4333-8333-333333333333\"\n    ]\n  },\n  \"sort\": [\n    \"attendanceDate\",\n    \"desc\"\n  ]\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.post.searchAttendance\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.466Z\",\n  \"params\": {\n    \"resmsgid\": \"6bff2192-c90d-45da-b2f4-31a802c04b7d\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Attendance List Fetched Successfully\"\n  },\n  \"responseCode\": 200,\n  \"data\": {\n    \"attendanceList\": [\n      {\n        \"attendanceId\": \"be050e23-4cce-455d-a8db-d53c9bab62ec\",\n        \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n        \"userId\": \"33333333-3333-4333-8333-333333333333\",\n        \"attendanceDate\": \"2026-12-20\",\n        \"attendance\": \"present\",\n        \"remark\": null,\n        \"latitude\": null,\n        \"longitude\": null,\n        \"image\": null,\n        \"metaData\": null,\n        \"syncTime\": null,\n        \"session\": null,\n        \"context\": \"event\",\n        \"contextId\": \"eeeeeeee-0000-4000-8000-000000000001\",\n        \"createdAt\": \"2026-12-21T10:52:45.402Z\",\n        \"updatedAt\": \"2026-12-21T10:52:45.402Z\",\n        \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"scope\": \"Learner\"\n      },\n      {\n        \"attendanceId\": \"69c42632-604c-4dc6-af26-f3d94f2f6ba3\",\n        \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n        \"userId\": \"22222222-2222-4222-8222-222222222222\",\n        \"attendanceDate\": \"2026-12-20\",\n        \"attendance\": \"present\",\n        \"remark\": null,\n        \"latitude\": null,\n        \"longitude\": null,\n        \"image\": null,\n        \"metaData\": {\n          \"duration\": 45\n        },\n        \"syncTime\": null,\n        \"session\": null,\n        \"context\": \"event\",\n        \"contextId\": \"eeeeeeee-0000-4000-8000-000000000001\",\n        \"createdAt\": \"2026-12-21T10:52:45.399Z\",\n        \"updatedAt\": \"2026-12-21T10:52:45.399Z\",\n        \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"scope\": \"Learner\"\n      },\n      {\n        \"attendanceId\": \"3cbe9e9b-6ab0-4092-82c3-8c0065048fb3\",\n        \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n        \"userId\": \"33333333-3333-4333-8333-333333333333\",\n        \"attendanceDate\": \"2026-12-20\",\n        \"attendance\": \"present\",\n        \"remark\": \"Unwell\",\n        \"latitude\": null,\n        \"longitude\": null,\n        \"image\": null,\n        \"metaData\": null,\n        \"syncTime\": null,\n        \"session\": null,\n        \"context\": \"cohort\",\n        \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n        \"createdAt\": \"2026-12-21T10:52:45.377Z\",\n        \"updatedAt\": \"2026-12-21T10:52:45.406Z\",\n        \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"scope\": \"Learner\"\n      },\n      {\n        \"attendanceId\": \"7cbd8146-1dcb-4bfd-83bf-5819979164f0\",\n        \"tenantId\": \"aaaaaaaa-0000-4000-8000-000000000001\",\n        \"userId\": \"22222222-2222-4222-8222-222222222222\",\n        \"attendanceDate\": \"2026-12-20\",\n        \"attendance\": \"present\",\n        \"remark\": \"Corrected: left early\",\n        \"latitude\": null,\n        \"longitude\": null,\n        \"image\": null,\n        \"metaData\": {\n          \"source\": \"postman\"\n        },\n        \"syncTime\": null,\n        \"session\": null,\n        \"context\": \"cohort\",\n        \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n        \"createdAt\": \"2026-12-21T10:52:45.251Z\",\n        \"updatedAt\": \"2026-12-21T10:52:45.369Z\",\n        \"createdBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"updatedBy\": \"11111111-1111-4111-8111-111111111111\",\n        \"scope\": \"Learner\"\n      }\n    ]\n  }\n}"
+            }
+          ]
+        },
+        {
+          "name": "List attendance - facets (percentages)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 200', function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance/list",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance",
+                "list"
+              ]
+            },
+            "description": "Searches attendance rows of the tenant in the `tenantid` header.\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n\n**Body**\n| Field | Rules |\n|---|---|\n| `limit` | number, default 20 |\n| `page` | page number (1-based); offset = `limit * (page - 1)` |\n| `filters` | object. Allowed keys: any `Attendance` column (`userId`, `contextId`, `context`, `scope`, `attendance`, `attendanceDate`, ...) plus `fromDate` + `toDate` (`yyyy-mm-dd`, both needed for a range). A column filter given an array matches any value (e.g. `userId: [..]`). `attendanceDate` also matches rows with a NULL date. Any other key → `400 Please Enter Valid Key to Search` |\n| `sort` | `[column, \"asc\"\\|\"desc\"]` (without facets the column must be an `Attendance` column) |\n| `facets` | array of column names: returns counts and percentages per value instead of rows (see the facets request) |\n\n**Response**: `200` `data.attendanceList` (rows) or, with facets, `data.result`.\n\n**Known issues**: all matching rows are loaded and paging is done in memory (slow for large tenants); no total count is returned; `fromDate` without `toDate` is rejected as an invalid key.\n\n**Facets**: for each column in `facets`, the rows matching `filters` are grouped by that column's value and the response gives, per value, the count of each attendance value and `<value>_percentage` (2 decimals, as strings). With facets, `sort` must be `[\"present_percentage\"|\"absent_percentage\"|\"<attendance value>_percentage\", \"asc\"|\"desc\"]`; any other sort key → `400 Invalid Sort Key for facets`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"filters\": {\n    \"context\": \"event\",\n    \"attendanceDate\": \"{{attendanceDate}}\"\n  },\n  \"facets\": [\n    \"contextId\",\n    \"userId\"\n  ],\n  \"sort\": [\n    \"present_percentage\",\n    \"desc\"\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance/list",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance",
+                    "list"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"filters\": {\n    \"context\": \"event\",\n    \"attendanceDate\": \"2026-12-20\"\n  },\n  \"facets\": [\n    \"contextId\",\n    \"userId\"\n  ],\n  \"sort\": [\n    \"present_percentage\",\n    \"desc\"\n  ]\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.post.searchAttendance\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.484Z\",\n  \"params\": {\n    \"resmsgid\": \"b10dbe48-c32c-4525-80d3-4007138ab1cf\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Attendance List Fetched Successfully\"\n  },\n  \"responseCode\": 200,\n  \"data\": {\n    \"result\": {\n      \"contextId\": {\n        \"eeeeeeee-0000-4000-8000-000000000001\": {\n          \"present\": 2,\n          \"present_percentage\": \"100.00\"\n        }\n      },\n      \"userId\": {\n        \"33333333-3333-4333-8333-333333333333\": {\n          \"present\": 1,\n          \"present_percentage\": \"100.00\"\n        },\n        \"22222222-2222-4222-8222-222222222222\": {\n          \"present\": 1,\n          \"present_percentage\": \"100.00\"\n        }\n      }\n    }\n  }\n}"
+            }
+          ]
+        },
+        {
+          "name": "List attendance - invalid filter key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 400', function () { pm.response.to.have.status(400); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance/list",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance",
+                "list"
+              ]
+            },
+            "description": "Searches attendance rows of the tenant in the `tenantid` header.\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n\n**Body**\n| Field | Rules |\n|---|---|\n| `limit` | number, default 20 |\n| `page` | page number (1-based); offset = `limit * (page - 1)` |\n| `filters` | object. Allowed keys: any `Attendance` column (`userId`, `contextId`, `context`, `scope`, `attendance`, `attendanceDate`, ...) plus `fromDate` + `toDate` (`yyyy-mm-dd`, both needed for a range). A column filter given an array matches any value (e.g. `userId: [..]`). `attendanceDate` also matches rows with a NULL date. Any other key → `400 Please Enter Valid Key to Search` |\n| `sort` | `[column, \"asc\"\\|\"desc\"]` (without facets the column must be an `Attendance` column) |\n| `facets` | array of column names: returns counts and percentages per value instead of rows (see the facets request) |\n\n**Response**: `200` `data.attendanceList` (rows) or, with facets, `data.result`.\n\n**Known issues**: all matching rows are loaded and paging is done in memory (slow for large tenants); no total count is returned; `fromDate` without `toDate` is rejected as an invalid key.\n\nNegative example: a filter key that is not a column → **400** `Please Enter Valid Key to Search. Invalid Key entered Is cohortName`.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"filters\": {\n    \"cohortName\": \"Batch A\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "400 Bad Request (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance/list",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance",
+                    "list"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"filters\": {\n    \"cohortName\": \"Batch A\"\n  }\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.post.searchAttendance\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.501Z\",\n  \"params\": {\n    \"resmsgid\": \"526f6dca-2026-481e-8cdc-d76390cc8b64\",\n    \"status\": \"failed\",\n    \"err\": \"Please Enter Valid Key to Search. Invalid Key entered Is cohortName\",\n    \"errmsg\": \"BAD_REQUEST\"\n  },\n  \"responseCode\": 400,\n  \"result\": {}\n}"
+            }
+          ]
+        },
+        {
+          "name": "Bulk delete attendance",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 200', function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance/bulkDelete",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance",
+                "bulkDelete"
+              ]
+            },
+            "description": "**Hard-deletes** attendance rows of the tenant in the `tenantid` header. Each record identifies rows by `userId` + context ID(s) + `date`.\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n\n**Body**: `attendanceRecords[]` (at least one), each:\n| Field | Rules |\n|---|---|\n| `userId` | required, non-empty string |\n| `contextId` **or** `contextIds` | exactly one of them: a single ID or an array of IDs (both → error for that record) |\n| `date` | required, `yyyy-mm-dd`, real calendar date |\n\nThe class-validator DTO is **not** applied on this route (no ValidationPipe); the service validates each record itself, so problems are reported per record instead of rejecting the request.\n\n**Responses**\n- All deleted: `200` `{ totalCount, deletedAttendance: [...] }`, `Bulk Attendance Deleted successfully`.\n- Some failed (e.g. `Attendance record not found`): `200` `{ totalCount, errors, successfulDeletions }`.\n- None deleted: `400` `Attendance records cannot be deleted. Error: ...`.\n- A non-UUID `userId`/`contextId` fails in the database query (`500`).\n\nKafka `ATTENDANCE_DELETED` is published per row when Kafka is enabled. Deleting session rows does **not** re-sync the cohort day row.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"attendanceRecords\": [\n    {\n      \"userId\": \"{{learnerId1}}\",\n      \"contextIds\": [\n        \"{{cohortId}}\",\n        \"{{eventRepetitionId}}\"\n      ],\n      \"date\": \"{{attendanceDate}}\"\n    },\n    {\n      \"userId\": \"{{learnerId2}}\",\n      \"contextId\": \"{{eventRepetitionId}}\",\n      \"date\": \"{{attendanceDate}}\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "DELETE",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance/bulkDelete",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance",
+                    "bulkDelete"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"attendanceRecords\": [\n    {\n      \"userId\": \"22222222-2222-4222-8222-222222222222\",\n      \"contextIds\": [\n        \"cccccccc-0000-4000-8000-000000000001\",\n        \"eeeeeeee-0000-4000-8000-000000000001\"\n      ],\n      \"date\": \"2026-12-20\"\n    },\n    {\n      \"userId\": \"33333333-3333-4333-8333-333333333333\",\n      \"contextId\": \"eeeeeeee-0000-4000-8000-000000000001\",\n      \"date\": \"2026-12-20\"\n    }\n  ]\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.delete.bulkDeleteAttendance\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.519Z\",\n  \"params\": {\n    \"resmsgid\": \"6547eff1-4937-46bd-a197-5bbbd4f1db03\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Bulk Attendance Deleted successfully\"\n  },\n  \"responseCode\": 200,\n  \"totalCount\": 3,\n  \"deletedAttendance\": [\n    {\n      \"status\": \"deleted\",\n      \"attendance\": {\n        \"userId\": \"22222222-2222-4222-8222-222222222222\",\n        \"contextId\": \"cccccccc-0000-4000-8000-000000000001\",\n        \"date\": \"2026-12-20\",\n        \"attendanceId\": \"7cbd8146-1dcb-4bfd-83bf-5819979164f0\"\n      }\n    },\n    {\n      \"status\": \"deleted\",\n      \"attendance\": {\n        \"userId\": \"22222222-2222-4222-8222-222222222222\",\n        \"contextId\": \"eeeeeeee-0000-4000-8000-000000000001\",\n        \"date\": \"2026-12-20\",\n        \"attendanceId\": \"69c42632-604c-4dc6-af26-f3d94f2f6ba3\"\n      }\n    },\n    {\n      \"status\": \"deleted\",\n      \"attendance\": {\n        \"userId\": \"33333333-3333-4333-8333-333333333333\",\n        \"contextId\": \"eeeeeeee-0000-4000-8000-000000000001\",\n        \"date\": \"2026-12-20\",\n        \"attendanceId\": \"be050e23-4cce-455d-a8db-d53c9bab62ec\"\n      }\n    }\n  ]\n}"
+            }
+          ]
+        },
+        {
+          "name": "Bulk delete attendance - record not found",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 400', function () { pm.response.to.have.status(400); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "tenantid",
+                "value": "{{tenantId}}"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/attendance/bulkDelete",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "attendance",
+                "bulkDelete"
+              ]
+            },
+            "description": "Negative example: the rows were deleted by the previous request, so nothing matches → **400** `Attendance records cannot be deleted. Error: Attendance record not found`.\n\n**Headers**\n- `Authorization: Bearer {{accessToken}}` (collection auth). Required: the user ID (`sub` claim) becomes `createdBy`/`updatedBy`. Missing or undecodable token → `401 Invalid or missing token` / `Auth token invalid`. The signature is **not** verified (the token is only decoded with `jwt-decode`); in deployed environments the gateway verifies it.\n- `tenantid: {{tenantId}}`. Required. Missing → `400 {\"statusCode\":400,\"errorMessage\":\"tenantId is missing in headers\"}` (note: a different body shape from the other errors). It is not validated as a UUID; a non-UUID value fails in the database (`500`).\n",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"attendanceRecords\": [\n    {\n      \"userId\": \"{{learnerId2}}\",\n      \"contextId\": \"{{eventRepetitionId}}\",\n      \"date\": \"{{attendanceDate}}\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "response": [
+            {
+              "name": "400 Bad Request (local run)",
+              "originalRequest": {
+                "method": "DELETE",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  },
+                  {
+                    "key": "tenantid",
+                    "value": "{{tenantId}}"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/attendance/bulkDelete",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "attendance",
+                    "bulkDelete"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"attendanceRecords\": [\n    {\n      \"userId\": \"33333333-3333-4333-8333-333333333333\",\n      \"contextId\": \"eeeeeeee-0000-4000-8000-000000000001\",\n      \"date\": \"2026-12-20\"\n    }\n  ]\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Bad Request",
+              "code": 400,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.delete.bulkDeleteAttendance\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.538Z\",\n  \"params\": {\n    \"resmsgid\": \"434259fd-35da-4a35-81ec-505bc376acc8\",\n    \"status\": \"failed\",\n    \"err\": \"Attendance records cannot be deleted. Error: Attendance record not found\",\n    \"errmsg\": \"BAD_REQUEST\"\n  },\n  \"responseCode\": 400,\n  \"result\": {}\n}"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Role Permission",
+      "description": "`RolePermissionMappingController` (`/role-permission`): CRUD for the `RolePermission` table. Not enforced anywhere (the permission middleware is not applied), no auth, no tenant; create and get are broken (see each request).",
+      "item": [
+        {
+          "name": "Create permission (broken: always 500)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 500', function () { pm.response.to.have.status(500); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/role-permission/create",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "role-permission",
+                "create"
+              ]
+            },
+            "description": "Intended to add a role → API path permission.\n\n**Body** (`RolePermissionCreateDto`, no validation): `roleTitle`, `apiPath`, `requestType`.\n\n**Bug (actual behaviour)**: always **500**. The service saves only `roleTitle`, `apiPath` and `requestType`, but the table's `module` column is `NOT NULL` → `null value in column \"module\" ... violates not-null constraint`. `requestType` is a `text[]` column, so a plain string such as `\"POST\"` also fails (`malformed array literal`); it must be a PostgreSQL array literal such as `\"{POST,GET}\"`. Rows can only be added directly in the database.\n\n**Status of this module**: the `RolePermission` table is meant to feed a permission middleware, but that middleware is **not applied to any route**, so these permissions are never enforced. No headers are needed. Responses use the standard envelope with the result spread into the top level (`APIResponse.success`).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"roleTitle\": \"Learner\",\n  \"apiPath\": \"/api/v1/attendance/*\",\n  \"requestType\": \"{POST,GET}\",\n  \"module\": \"attendance\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": [
+            {
+              "name": "500 Internal Server Error (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/role-permission/create",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "role-permission",
+                    "create"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"roleTitle\": \"Learner\",\n  \"apiPath\": \"/api/v1/attendance/*\",\n  \"requestType\": \"{POST,GET}\",\n  \"module\": \"attendance\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "Internal Server Error",
+              "code": 500,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.create.permission\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.555Z\",\n  \"params\": {\n    \"resmsgid\": \"05b5dcee-0c24-46bf-95f5-8270c5515c4c\",\n    \"status\": \"failed\",\n    \"err\": \"null value in column \\\"module\\\" of relation \\\"RolePermission\\\" violates not-null constraint\",\n    \"errmsg\": \"Failed to add permission data.\"\n  },\n  \"responseCode\": 500,\n  \"result\": {}\n}"
+            }
+          ]
+        },
+        {
+          "name": "Get permission (broken: never returns rows)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 200', function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/role-permission/get",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "role-permission",
+                "get"
+              ]
+            },
+            "description": "Intended to fetch permissions by `roleTitle` and `apiPath`.\n\n**Bug (actual behaviour)**: both controller parameters are bound to the **whole body** (`@Body() roleTitle`, `@Body() apiPath`), so the query compares the column with an object and returns nothing. The response is `200 Permission fetch successfully.` with no permission data, even when matching rows exist (checked with a row inserted directly in the database).\n\n**Status of this module**: the `RolePermission` table is meant to feed a permission middleware, but that middleware is **not applied to any route**, so these permissions are never enforced. No headers are needed. Responses use the standard envelope with the result spread into the top level (`APIResponse.success`).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"roleTitle\": \"Learner\",\n  \"apiPath\": \"/api/v1/attendance/*\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/role-permission/get",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "role-permission",
+                    "get"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"roleTitle\": \"Learner\",\n  \"apiPath\": \"/api/v1/attendance/*\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.get.permission\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.572Z\",\n  \"params\": {\n    \"resmsgid\": \"97fb748b-4bb1-4a1b-926a-03c53989e27b\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Permission fetch successfully.\"\n  },\n  \"responseCode\": 200\n}"
+            }
+          ]
+        },
+        {
+          "name": "Update permission",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 200', function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/role-permission/update",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "role-permission",
+                "update"
+              ]
+            },
+            "description": "Updates `roleTitle`, `apiPath` and `requestType` of the row whose ID is `permissionId`.\n\n**Body**: `permissionId` (row UUID, required in practice), `roleTitle`, `apiPath`, `requestType` (PostgreSQL array literal, e.g. `\"{POST,GET}\"`). No validation.\n\n**Response**: `200` with the TypeORM update result spread in (`affected: 1` when the row exists, `affected: 0` otherwise: still `200`). With the default `rolePermissionId` (no such row in a fresh database) `affected` is 0. A plain string `requestType` fails with `500 malformed array literal`.\n\n**Status of this module**: the `RolePermission` table is meant to feed a permission middleware, but that middleware is **not applied to any route**, so these permissions are never enforced. No headers are needed. Responses use the standard envelope with the result spread into the top level (`APIResponse.success`).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"permissionId\": \"{{rolePermissionId}}\",\n  \"roleTitle\": \"Learner\",\n  \"apiPath\": \"/api/v1/attendance/*\",\n  \"requestType\": \"{POST,GET}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "POST",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/role-permission/update",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "role-permission",
+                    "update"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"permissionId\": \"99999999-0000-4000-8000-000000000001\",\n  \"roleTitle\": \"Learner\",\n  \"apiPath\": \"/api/v1/attendance/*\",\n  \"requestType\": \"{POST,GET}\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.update.permission\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.590Z\",\n  \"params\": {\n    \"resmsgid\": \"3e4fdb73-a5a0-47e1-be48-c378f98737ad\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Permission updated successfully.\"\n  },\n  \"responseCode\": 200,\n  \"generatedMaps\": [],\n  \"raw\": [],\n  \"affected\": 0\n}"
+            }
+          ]
+        },
+        {
+          "name": "Delete permission",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "let json = {};",
+                  "try { json = pm.response.json(); } catch (e) { /* not JSON */ }",
+                  "pm.test('Status code is 200', function () { pm.response.to.have.status(200); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{attendanceBaseUrl}}/role-permission/delete",
+              "host": [
+                "{{attendanceBaseUrl}}"
+              ],
+              "path": [
+                "role-permission",
+                "delete"
+              ]
+            },
+            "description": "Deletes permission rows. The **whole JSON body** is used as the delete criteria, so send `{\"rolePermissionId\": \"<uuid>\"}`.\n\n**Response**: `200` with the delete result spread in (`affected: 1` when a row was deleted, `0` otherwise: still `200`).\n\n**Caution**: the body is passed straight to TypeORM `delete()`; any column combination is accepted as criteria (e.g. `{\"roleTitle\":\"Learner\"}` deletes every Learner row).\n\n**Status of this module**: the `RolePermission` table is meant to feed a permission middleware, but that middleware is **not applied to any route**, so these permissions are never enforced. No headers are needed. Responses use the standard envelope with the result spread into the top level (`APIResponse.success`).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"rolePermissionId\": \"{{rolePermissionId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "response": [
+            {
+              "name": "200 OK (local run)",
+              "originalRequest": {
+                "method": "DELETE",
+                "header": [
+                  {
+                    "key": "Content-Type",
+                    "value": "application/json"
+                  }
+                ],
+                "url": {
+                  "raw": "{{attendanceBaseUrl}}/role-permission/delete",
+                  "host": [
+                    "{{attendanceBaseUrl}}"
+                  ],
+                  "path": [
+                    "role-permission",
+                    "delete"
+                  ]
+                },
+                "body": {
+                  "mode": "raw",
+                  "raw": "{\n  \"rolePermissionId\": \"99999999-0000-4000-8000-000000000001\"\n}",
+                  "options": {
+                    "raw": {
+                      "language": "json"
+                    }
+                  }
+                }
+              },
+              "status": "OK",
+              "code": 200,
+              "_postman_previewlanguage": "json",
+              "header": [
+                {
+                  "key": "Content-Type",
+                  "value": "application/json; charset=utf-8"
+                }
+              ],
+              "body": "{\n  \"id\": \"api.delete.permission\",\n  \"ver\": \"1.0\",\n  \"ts\": \"2026-12-21T10:52:45.606Z\",\n  \"params\": {\n    \"resmsgid\": \"4ef26d61-5b7d-40a6-a2e5-325da04b1d8d\",\n    \"status\": \"successful\",\n    \"err\": null,\n    \"errmsg\": null,\n    \"successmessage\": \"Permission deleted successfully.\"\n  },\n  \"responseCode\": 200,\n  \"raw\": [],\n  \"affected\": 0\n}"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "attendanceBaseUrl",
+      "value": "http://localhost:3000/api/v1",
+      "type": "string",
+      "description": "Service base URL including the global prefix"
+    },
+    {
+      "key": "accessToken",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJ1c2VyX3JvbGVzIjpbIkxlYXJuZXIiXSwibmFtZSI6IlRlc3QgRmFjaWxpdGF0b3IifQ.c2lnbmF0dXJl",
+      "type": "string",
+      "description": "Synthetic unsigned JWT; sub = userId. Replace with a real token when calling through the gateway"
+    },
+    {
+      "key": "tenantId",
+      "value": "aaaaaaaa-0000-4000-8000-000000000001",
+      "type": "string",
+      "description": "Tenant UUID sent in the tenantid header"
+    },
+    {
+      "key": "userId",
+      "value": "11111111-1111-4111-8111-111111111111",
+      "type": "string",
+      "description": "Acting user (facilitator); must equal the token's sub"
+    },
+    {
+      "key": "learnerId1",
+      "value": "22222222-2222-4222-8222-222222222222",
+      "type": "string",
+      "description": "Learner 1"
+    },
+    {
+      "key": "learnerId2",
+      "value": "33333333-3333-4333-8333-333333333333",
+      "type": "string",
+      "description": "Learner 2"
+    },
+    {
+      "key": "cohortId",
+      "value": "cccccccc-0000-4000-8000-000000000001",
+      "type": "string",
+      "description": "Cohort context ID"
+    },
+    {
+      "key": "eventRepetitionId",
+      "value": "eeeeeeee-0000-4000-8000-000000000001",
+      "type": "string",
+      "description": "Session context ID (event service eventRepetitionId)"
+    },
+    {
+      "key": "attendanceDate",
+      "value": "2026-12-20",
+      "type": "string",
+      "description": "yyyy-mm-dd; recalculated to yesterday (IST) when autoDates is true"
+    },
+    {
+      "key": "futureDate",
+      "value": "2026-12-23",
+      "type": "string",
+      "description": "A date after today; recalculated when autoDates is true"
+    },
+    {
+      "key": "attendanceId",
+      "value": "",
+      "type": "string",
+      "description": "Set by Create attendance"
+    },
+    {
+      "key": "rolePermissionId",
+      "value": "99999999-0000-4000-8000-000000000001",
+      "type": "string",
+      "description": "Permission row ID for update/delete"
+    },
+    {
+      "key": "autoDates",
+      "value": "true",
+      "type": "string",
+      "description": "true: the collection pre-request script recalculates the date variables"
+    }
+  ],
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// Keep dates valid whenever the collection is run: attendance cannot be marked for a future date (IST).",
+          "if (pm.collectionVariables.get('autoDates') !== 'false') {",
+          "  const dayMs = 24 * 60 * 60 * 1000;",
+          "  const nowIst = new Date(Date.now() + 5.5 * 60 * 60 * 1000);",
+          "  const ymd = (offsetDays) => new Date(nowIst.getTime() + offsetDays * dayMs).toISOString().slice(0, 10);",
+          "  pm.collectionVariables.set('attendanceDate', ymd(-1));",
+          "  pm.collectionVariables.set('futureDate', ymd(2));",
+          "}"
+        ]
+      }
+    }
+  ]
+}
